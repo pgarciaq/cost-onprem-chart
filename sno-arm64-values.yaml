@@ -22,6 +22,10 @@ global:
 
 # Custom arm64 ROS image (phase16: native engine, quotas, cluster-quotas)
 ros:
+  # Namespace-qualified SA required by ros-ocp-backend #1067 validation (bare
+  # names are fatal at startup). The Koku tag-sync SA runs in the chart namespace.
+  internalAuth:
+    allowedServiceAccounts: "cost-onprem:koku"
   image:
     repository: image-registry.openshift-image-registry.svc:5000/cost-onprem/ros-ocp-backend
     tag: "branch-202611171356"
