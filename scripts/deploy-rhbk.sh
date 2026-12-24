@@ -1927,6 +1927,91 @@ create_realm_users() {
     echo ""
 }
 
+# Verify an org group is provisioned as declared: the group itself carries
+# non-empty org_id/account_number attributes and the expected sub-group
+# exists beneath it. Uses GET /groups/{id} and GET /groups/{id}/children —
+# the admin API's list/search endpoints strip `attributes`/`subGroups` from
+# brief representations, the artifact that made #1243 look like partial
+# application (lab-verified 2026-12-24). Asserts the sub-group by name only.
+# Args: $1=keycloak_url $2=access_token $3=group_id $4=subgroup_name
+# Returns 0 when verified; 1 naming the missing piece.
+verify_org_group_provisioned() {
+    local keycloak_url="$1" access_token="$2" group_id="$3" subgroup_name="$4"
+
+    # Group attributes: the single-group GET returns the full representation.
+    local tmp_group
+    tmp_group=$(mktemp "${TMPDIR:-/tmp}/rhbk-org-group-XXXXXX")
+    local group_http_code
+    group_http_code=$(curl -sk -o "$tmp_group" -w "%{http_code}" \
+        -X GET "$keycloak_url/admin/realms/$REALM_NAME/groups/$group_id" \
+        -H "Authorization: Bearer $access_token" 2>/dev/null)
+    if [ "$group_http_code" != "200" ]; then
+        echo_error "Verify GET for org group '$group_id' failed (HTTP $group_http_code)"
+        rm -f "$tmp_group"
+        return 1
+    fi
+    # jq exits 0 with no output on empty input, which would false-pass the
+    # missing-attributes check below — require a non-empty body first.
+    if [ ! -s "$tmp_group" ]; then
+        echo_error "Verify GET for org group '$group_id' returned an empty body (HTTP $group_http_code)"
+        rm -f "$tmp_group"
+        return 1
+    fi
+
+    local missing_attributes
+    if ! missing_attributes=$(jq -r '
+        def nonempty: (. // "") | gsub("^\\s+|\\s+$"; "") | length > 0;
+        [ (if (((.attributes.org_id // [])[0] // "") | nonempty) then empty else "org_id" end),
+          (if (((.attributes.account_number // [])[0] // "") | nonempty) then empty else "account_number" end)
+        ] | join(",")' "$tmp_group" 2>/dev/null); then
+        echo_error "Verify GET for org group '$group_id' returned invalid JSON"
+        rm -f "$tmp_group"
+        return 1
+    fi
+    rm -f "$tmp_group"
+
+    if [ -n "$missing_attributes" ]; then
+        echo_error "Org group '$group_id' is missing attributes after write: $missing_attributes"
+        return 1
+    fi
+
+    # Sub-group: the children endpoint is the authoritative source — the
+    # parent's embedded .subGroups field may be stripped by the same artifact.
+    local tmp_children
+    tmp_children=$(mktemp "${TMPDIR:-/tmp}/rhbk-org-children-XXXXXX")
+    local children_http_code
+    children_http_code=$(curl -sk -o "$tmp_children" -w "%{http_code}" \
+        -X GET "$keycloak_url/admin/realms/$REALM_NAME/groups/$group_id/children" \
+        -H "Authorization: Bearer $access_token" 2>/dev/null)
+    if [ "$children_http_code" != "200" ]; then
+        echo_error "Verify GET children for org group '$group_id' failed (HTTP $children_http_code)"
+        rm -f "$tmp_children"
+        return 1
+    fi
+    if [ ! -s "$tmp_children" ]; then
+        echo_error "Verify GET children for org group '$group_id' returned an empty body (HTTP $children_http_code)"
+        rm -f "$tmp_children"
+        return 1
+    fi
+
+    local subgroup_id
+    if ! subgroup_id=$(jq -r --arg name "$subgroup_name" \
+        '.[] | select(.name == $name) | .id // empty' "$tmp_children" 2>/dev/null); then
+        echo_error "Verify GET children for org group '$group_id' returned invalid JSON"
+        rm -f "$tmp_children"
+        return 1
+    fi
+    rm -f "$tmp_children"
+
+    if [ -z "$subgroup_id" ]; then
+        echo_error "Org group '$group_id' is missing sub-group '$subgroup_name'"
+        return 1
+    fi
+
+    echo_success "✓ Verified org group '$group_id' (org_id, account_number, sub-group '$subgroup_name' present)"
+    return 0
+}
+
 # Create organization groups for multi-org Keycloak-to-RBAC sync.
 # For each distinct orgId in realmUsers, creates:
 #   - A top-level group named {ORG_GROUP_PREFIX}{orgId}
@@ -1974,6 +2059,7 @@ create_org_groups() {
     echo_info "Found $org_count distinct organization(s) in realmUsers"
 
     local o=0
+    local fail_count=0
     while [ $o -lt "$org_count" ]; do
         ACCESS_TOKEN=$(_obtain_admin_token "$KEYCLOAK_URL" "$ADMIN_USERNAME" "$ADMIN_PASSWORD")
         if [ -z "$ACCESS_TOKEN" ]; then
@@ -1981,6 +2067,10 @@ create_org_groups() {
             return 1
         fi
 
+        # Per-org failure flag: any failure in this iteration marks the org
+        # failed; the flag folds into fail_count once at the end (one count
+        # per org, matching create_realm_users' per-user counting).
+        local org_failed=0
         local org_id account_number group_name
         org_id=$(echo "$orgs_json" | jq -r ".[$o].orgId")
         account_number=$(echo "$orgs_json" | jq -r ".[$o].accountNumber")
@@ -2012,16 +2102,30 @@ create_org_groups() {
             existing_group=$(curl -sk -X GET "$KEYCLOAK_URL/admin/realms/$REALM_NAME/groups?search=$group_name&exact=true" \
                 -H "Authorization: Bearer $ACCESS_TOKEN" 2>/dev/null)
             local group_id
-            group_id=$(echo "$existing_group" | jq -r ".[0].id // empty")
-            if [ -n "$group_id" ]; then
-                curl -sk -X PUT "$KEYCLOAK_URL/admin/realms/$REALM_NAME/groups/$group_id" \
-                    -H "Authorization: Bearer $ACCESS_TOKEN" \
-                    -H "Content-Type: application/json" \
-                    -d "$group_payload" >/dev/null 2>&1
+            group_id=$(safe_jq -r '.[0].id // empty' "$existing_group")
+            if [ -z "$group_id" ]; then
+                echo_error "  Could not resolve existing group ID for '$group_name'"
+                fail_count=$((fail_count + 1))
+                o=$((o + 1))
+                continue
+            fi
+            local ATTR_HTTP_CODE
+            ATTR_HTTP_CODE=$(curl -sk -o /dev/null -w "%{http_code}" \
+                -X PUT "$KEYCLOAK_URL/admin/realms/$REALM_NAME/groups/$group_id" \
+                -H "Authorization: Bearer $ACCESS_TOKEN" \
+                -H "Content-Type: application/json" \
+                -d "$group_payload" 2>/dev/null)
+            if [ "$ATTR_HTTP_CODE" = "204" ] || [ "$ATTR_HTTP_CODE" = "200" ]; then
                 echo_success "  ✓ Group '$group_name' updated"
+            else
+                echo_error "  Failed to update attributes for group '$group_name' (HTTP $ATTR_HTTP_CODE)"
+                fail_count=$((fail_count + 1))
+                o=$((o + 1))
+                continue
             fi
         else
             echo_error "  Failed to create group '$group_name' (HTTP $GROUP_HTTP_CODE)"
+            fail_count=$((fail_count + 1))
             o=$((o + 1))
             continue
         fi
@@ -2031,10 +2135,11 @@ create_org_groups() {
         groups_response=$(curl -sk -X GET "$KEYCLOAK_URL/admin/realms/$REALM_NAME/groups?search=$group_name&exact=true" \
             -H "Authorization: Bearer $ACCESS_TOKEN" 2>/dev/null)
         local GROUP_ID
-        GROUP_ID=$(echo "$groups_response" | jq -r ".[0].id // empty")
+        GROUP_ID=$(safe_jq -r '.[0].id // empty' "$groups_response")
 
         if [ -z "$GROUP_ID" ]; then
             echo_error "  Could not find group ID for '$group_name'"
+            fail_count=$((fail_count + 1))
             o=$((o + 1))
             continue
         fi
@@ -2057,13 +2162,29 @@ create_org_groups() {
             echo_warning "  Sub-group creation returned HTTP $SUB_HTTP_CODE (may already exist)"
         fi
 
-        # Find the admin sub-group ID via the parent group representation
-        # (GET /groups/{id}/children is not supported in all RHBK versions)
-        local group_detail
-        group_detail=$(curl -sk -X GET "$KEYCLOAK_URL/admin/realms/$REALM_NAME/groups/$GROUP_ID" \
+        # Verify-after-write via representation-correct endpoints: the group
+        # must carry its attributes and the sub-group must be reachable via
+        # /children. Runs after sub-group creation — a fresh-create verify
+        # placed earlier always fails. A failure here fails the org loudly
+        # instead of printing the per-org success line.
+        if ! verify_org_group_provisioned "$KEYCLOAK_URL" "$ACCESS_TOKEN" "$GROUP_ID" "$ORG_ADMIN_SUBGROUP"; then
+            echo_error "  Org group '$group_name' failed verification"
+            fail_count=$((fail_count + 1))
+            o=$((o + 1))
+            continue
+        fi
+
+        # Resolve the admin sub-group ID via the children endpoint — the
+        # authoritative sub-group source. The admin API's list/search and
+        # single-GET representations strip `attributes`/`subGroups` from
+        # brief representations (lab-verified 2026-12-24, #1243), so the
+        # parent's embedded .subGroups field is not trustworthy here.
+        local children_response
+        children_response=$(curl -sk -X GET "$KEYCLOAK_URL/admin/realms/$REALM_NAME/groups/$GROUP_ID/children" \
             -H "Authorization: Bearer $ACCESS_TOKEN" 2>/dev/null)
         local ADMIN_SG_ID
-        ADMIN_SG_ID=$(echo "$group_detail" | jq -r ".subGroups[] | select(.name==\"$ORG_ADMIN_SUBGROUP\") | .id // empty")
+        # shellcheck disable=SC2016  # $name is a jq --arg variable, not shell
+        ADMIN_SG_ID=$(safe_jq -r --arg name "$ORG_ADMIN_SUBGROUP" '.[] | select(.name == $name) | .id // empty' "$children_response")
 
         # Assign users to this org group and admin sub-group
         local user_count
@@ -2081,19 +2202,61 @@ create_org_groups() {
                 user_response=$(curl -sk -X GET "$KEYCLOAK_URL/admin/realms/$REALM_NAME/users?username=$u_name&exact=true" \
                     -H "Authorization: Bearer $ACCESS_TOKEN" 2>/dev/null)
                 local USER_ID
-                USER_ID=$(echo "$user_response" | jq -r ".[0].id // empty")
+                USER_ID=$(safe_jq -r '.[0].id // empty' "$user_response")
 
                 if [ -n "$USER_ID" ]; then
-                    # Add user to org group
-                    curl -sk -X PUT "$KEYCLOAK_URL/admin/realms/$REALM_NAME/users/$USER_ID/groups/$GROUP_ID" \
-                        -H "Authorization: Bearer $ACCESS_TOKEN" >/dev/null 2>&1
-                    echo_info "  Added user '$u_name' to group '$group_name'"
+                    local MEMB_HTTP_CODE ADMIN_MEMB_HTTP_CODE user_groups_response member_of
 
-                    # Add orgAdmin users to admin sub-group
-                    if [ "$u_admin" = "true" ] && [ -n "$ADMIN_SG_ID" ]; then
-                        curl -sk -X PUT "$KEYCLOAK_URL/admin/realms/$REALM_NAME/users/$USER_ID/groups/$ADMIN_SG_ID" \
-                            -H "Authorization: Bearer $ACCESS_TOKEN" >/dev/null 2>&1
-                        echo_info "  Added user '$u_name' to admin sub-group '$ORG_ADMIN_SUBGROUP'"
+                    # Add user to org group (status-checked, then read back)
+                    MEMB_HTTP_CODE=$(curl -sk -o /dev/null -w "%{http_code}" \
+                        -X PUT "$KEYCLOAK_URL/admin/realms/$REALM_NAME/users/$USER_ID/groups/$GROUP_ID" \
+                        -H "Authorization: Bearer $ACCESS_TOKEN" 2>/dev/null)
+                    if [ "$MEMB_HTTP_CODE" = "204" ] || [ "$MEMB_HTTP_CODE" = "200" ]; then
+                        # Membership read-back: assert the group NAME is present
+                        # in GET /users/{id}/groups (names only — the listing
+                        # carries the same brief-representation caveats).
+                        user_groups_response=$(curl -sk -X GET "$KEYCLOAK_URL/admin/realms/$REALM_NAME/users/$USER_ID/groups" \
+                            -H "Authorization: Bearer $ACCESS_TOKEN" 2>/dev/null)
+                        # shellcheck disable=SC2016  # $name is a jq --arg variable, not shell
+                        member_of=$(safe_jq -r --arg name "$group_name" '[.[] | select(.name == $name)] | length' "$user_groups_response")
+                        if [ -n "$member_of" ] && [ "$member_of" -ge 1 ]; then
+                            echo_info "  Added user '$u_name' to group '$group_name' (verified)"
+                        else
+                            echo_error "  User '$u_name' not in group '$group_name' after membership PUT (read-back found no match)"
+                            org_failed=1
+                        fi
+                    else
+                        echo_error "  Failed to add user '$u_name' to group '$group_name' (HTTP $MEMB_HTTP_CODE)"
+                        org_failed=1
+                    fi
+
+                    # Add orgAdmin users to admin sub-group (status-checked,
+                    # then read back). An unresolved sub-group ID is a counted
+                    # failure, not a silent skip.
+                    if [ "$u_admin" = "true" ]; then
+                        if [ -z "$ADMIN_SG_ID" ]; then
+                            echo_error "  Cannot add user '$u_name' to sub-group '$ORG_ADMIN_SUBGROUP': sub-group ID unresolved"
+                            org_failed=1
+                        else
+                            ADMIN_MEMB_HTTP_CODE=$(curl -sk -o /dev/null -w "%{http_code}" \
+                                -X PUT "$KEYCLOAK_URL/admin/realms/$REALM_NAME/users/$USER_ID/groups/$ADMIN_SG_ID" \
+                                -H "Authorization: Bearer $ACCESS_TOKEN" 2>/dev/null)
+                            if [ "$ADMIN_MEMB_HTTP_CODE" = "204" ] || [ "$ADMIN_MEMB_HTTP_CODE" = "200" ]; then
+                                user_groups_response=$(curl -sk -X GET "$KEYCLOAK_URL/admin/realms/$REALM_NAME/users/$USER_ID/groups" \
+                                    -H "Authorization: Bearer $ACCESS_TOKEN" 2>/dev/null)
+                                # shellcheck disable=SC2016  # $name is a jq --arg variable, not shell
+                                member_of=$(safe_jq -r --arg name "$ORG_ADMIN_SUBGROUP" '[.[] | select(.name == $name)] | length' "$user_groups_response")
+                                if [ -n "$member_of" ] && [ "$member_of" -ge 1 ]; then
+                                    echo_info "  Added user '$u_name' to admin sub-group '$ORG_ADMIN_SUBGROUP' (verified)"
+                                else
+                                    echo_error "  User '$u_name' not in admin sub-group '$ORG_ADMIN_SUBGROUP' after membership PUT (read-back found no match)"
+                                    org_failed=1
+                                fi
+                            else
+                                echo_error "  Failed to add user '$u_name' to admin sub-group '$ORG_ADMIN_SUBGROUP' (HTTP $ADMIN_MEMB_HTTP_CODE)"
+                                org_failed=1
+                            fi
+                        fi
                     fi
                 else
                     echo_warning "  User '$u_name' not found in Keycloak, skipping group assignment"
@@ -2102,10 +2265,22 @@ create_org_groups() {
             u=$((u + 1))
         done
 
-        echo_success "✓ Org group '$group_name' fully provisioned"
+        # Per-org gate: only a fully provisioned, verified org prints success;
+        # any failure counts the org once toward the function-level counter.
+        if [ "$org_failed" -eq 0 ]; then
+            echo_success "✓ Org group '$group_name' fully provisioned"
+        else
+            fail_count=$((fail_count + 1))
+        fi
         o=$((o + 1))
     done
 
+    # Function-level gate: fail loudly instead of printing overall success
+    # when any org failed (sibling create_realm_users pattern).
+    if [ "$fail_count" -gt 0 ]; then
+        echo_error "$fail_count of $org_count organization group(s) failed to provision"
+        return 1
+    fi
     echo_success "✓ All $org_count organization group(s) provisioned"
     echo ""
 }
