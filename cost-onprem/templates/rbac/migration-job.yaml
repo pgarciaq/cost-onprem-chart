@@ -105,6 +105,17 @@ spec:
             )
             if created:
                 perm_count += 1
+
+            # RBAC group-read permission: the iam-reader bootstrap filters on
+            # rbac:group:read, which cannot match the seeded rbac:*:* wildcard
+            # (resource_type "*" != "group"). Without this row the bootstrap
+            # silently falls back and /rbac/v1/groups/ returns 403 (#1245).
+            _, created = Permission.objects.get_or_create(
+                application="rbac", resource_type="group", verb="read",
+                defaults={"permission": "rbac:group:read", "tenant": public_tenant}
+            )
+            if created:
+                perm_count += 1
             print(f"Seeded {perm_count} permissions")
 
             # cost-management roles (application, admin_default, platform_default, access as app:res:verb)
