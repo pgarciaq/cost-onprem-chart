@@ -1,0 +1,141 @@
+{{- if .Values.database.deploy }}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "cost-onprem.fullname" . }}-db-ensure
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "cost-onprem.labels" . | nindent 4 }}
+    app.kubernetes.io/component: db-ensure
+  annotations:
+    # init-databases.sh only runs on empty PGDATA (image init hooks), so a
+    # postgres volume that predates a database-backed component (e.g. rbac)
+    # never gets its role/database (#1244). Re-run the stock, fully-guarded
+    # script against the live database service on every deploy. Fixes
+    # absence; not password drift on existing roles. Weight -9: after the
+    # database STS/Service (-10), before rbac-migrate (-5).
+    "helm.sh/hook": pre-install,pre-upgrade
+    "helm.sh/hook-weight": "-9"
+    "helm.sh/hook-delete-policy": before-hook-creation
+spec:
+  backoffLimit: 1
+  template:
+    metadata:
+      labels:
+        {{- include "cost-onprem.labels" . | nindent 8 }}
+        app.kubernetes.io/component: db-ensure
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      {{- with .Values.global.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- include "cost-onprem.securityContext.pod" . | nindent 8 }}
+      containers:
+        - name: db-ensure
+          image: "{{ .Values.database.server.image.repository }}:{{ .Values.database.server.image.tag }}"
+          imagePullPolicy: {{ .Values.global.pullPolicy }}
+          command: ["bash", "-c"]
+          args:
+            - |
+              set -e
+
+              MOUNT="{{ .Values.database.server.initScriptsMountPath }}"
+              MAX_WAIT=300
+              ELAPSED=0
+
+              echo "=== cost-onprem-db-ensure: re-asserting roles/databases ==="
+              echo "Waiting for PostgreSQL at ${PGHOST}:${PGPORT}..."
+              while ! timeout 5 bash -c "cat < /dev/null > /dev/tcp/${PGHOST}/${PGPORT}" 2>/dev/null; do
+                if [ $ELAPSED -ge $MAX_WAIT ]; then
+                  echo "ERROR: PostgreSQL not ready after ${MAX_WAIT} seconds"
+                  exit 1
+                fi
+                echo "PostgreSQL not ready (${ELAPSED}s elapsed), waiting..."
+                sleep 5
+                ELAPSED=$((ELAPSED + 5))
+              done
+              echo "✓ PostgreSQL is ready (waited ${ELAPSED}s)"
+
+              # TCP psql ignores POSTGRES_PASSWORD; PGPASSWORD is required
+              # (precedent: ros/jobs/koku-schema-grants.yaml).
+              export PGPASSWORD="$POSTGRES_PASSWORD"
+              bash "$MOUNT/init-databases.sh"
+              echo "✓ Database roles/databases ensured"
+          env:
+            - name: PGHOST
+              value: {{ include "cost-onprem.database.host" . | quote }}
+            - name: PGPORT
+              value: {{ .Values.database.server.port | quote }}
+            # Credential wiring mirrors the database StatefulSet.
+            - name: POSTGRES_USER
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "cost-onprem.database.defaultSecretName" . }}
+                  key: postgres-user
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "cost-onprem.database.defaultSecretName" . }}
+                  key: postgres-password
+            # Service users/passwords required by init-databases.sh
+            - name: ROS_USER
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "cost-onprem.database.defaultSecretName" . }}
+                  key: ros-user
+            - name: ROS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "cost-onprem.database.defaultSecretName" . }}
+                  key: ros-password
+            - name: KRUIZE_USER
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "cost-onprem.database.defaultSecretName" . }}
+                  key: kruize-user
+            - name: KRUIZE_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "cost-onprem.database.defaultSecretName" . }}
+                  key: kruize-password
+            - name: KOKU_USER
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "cost-onprem.database.defaultSecretName" . }}
+                  key: koku-user
+            - name: KOKU_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "cost-onprem.database.defaultSecretName" . }}
+                  key: koku-password
+            - name: RBAC_USER
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "cost-onprem.database.defaultSecretName" . }}
+                  key: rbac-user
+            - name: RBAC_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "cost-onprem.database.defaultSecretName" . }}
+                  key: rbac-password
+          volumeMounts:
+            - name: init-scripts
+              mountPath: {{ .Values.database.server.initScriptsMountPath | quote }}
+              readOnly: true
+          securityContext:
+            {{- include "cost-onprem.securityContext.container" . | nindent 12 }}
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+      volumes:
+        - name: init-scripts
+          configMap:
+            name: {{ include "cost-onprem.fullname" . }}-db-init
+{{- end }}
