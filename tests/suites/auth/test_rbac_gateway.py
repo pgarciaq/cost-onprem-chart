@@ -23,6 +23,7 @@ from rbac_bootstrap_scripts import (
 )
 from rbac_keycloak_users import (
     ensure_realm_user_with_password,
+    ensure_unmanaged_attribute_policy,
     fetch_keycloak_master_admin_token,
 )
 from suites.auth.test_gateway_auth import _check_gateway_reachable
@@ -157,6 +158,171 @@ def gateway_rbac_iam_user_jwt(
         keycloak_config,
         cluster_config,
     )
+
+
+def _provision_user_without_org_id(
+    keycloak_url: str,
+    realm: str,
+    admin_token: str,
+    username: str,
+    password: str,
+    account_number: str,
+    email: str,
+) -> None:
+    """Create or update a login-capable realm user with NO ``org_id`` attribute.
+
+    Keycloak drops empty-string attribute values, so a user provisioned with
+    ``org_id=""`` ends up with the attribute absent — the reachable state for
+    the missing-claim boundary (#1245). This helper provisions that state
+    deliberately (``account_number`` present, ``org_id`` key omitted) and
+    verifies it. The user must also be group-clean: group attributes are
+    inherited into the token (live-verified) and would supply ``org_id``,
+    defeating the test.
+
+    Raises ``RuntimeError`` on any provisioning failure — never skips: if
+    this user cannot be produced exactly, the boundary cannot be exercised.
+    """
+    base = keycloak_url.rstrip("/")
+    headers = {
+        "Authorization": f"Bearer {admin_token}",
+        "Content-Type": "application/json",
+    }
+
+    ensure_unmanaged_attribute_policy(base, realm, admin_token)
+
+    r = requests.get(
+        f"{base}/admin/realms/{realm}/users",
+        params={"username": username, "exact": "true"},
+        headers={"Authorization": f"Bearer {admin_token}"},
+        verify=False,
+        timeout=30,
+    )
+    if r.status_code != 200:
+        raise RuntimeError(
+            f"Keycloak GET users {username} failed: {r.status_code} {r.text[:300]}"
+        )
+    users = r.json()
+    user_id = users[0]["id"] if users else None
+
+    # firstName/lastName are required by RHBK's default user profile or the
+    # password grant is blocked by a VERIFY_PROFILE flow. No org_id key: an
+    # empty value would be silently dropped by Keycloak anyway, and a present
+    # value would defeat the boundary under test.
+    body = {
+        "username": username,
+        "enabled": True,
+        "email": email,
+        "emailVerified": True,
+        "firstName": username.capitalize(),
+        "lastName": "User",
+        "attributes": {"account_number": [account_number]},
+    }
+
+    if user_id:
+        pr = requests.put(
+            f"{base}/admin/realms/{realm}/users/{user_id}",
+            json=body,
+            headers=headers,
+            verify=False,
+            timeout=30,
+        )
+        if pr.status_code not in (200, 204):
+            raise RuntimeError(
+                f"Keycloak PUT user {username} failed: {pr.status_code} {pr.text[:300]}"
+            )
+    else:
+        cr = requests.post(
+            f"{base}/admin/realms/{realm}/users",
+            json=body,
+            headers=headers,
+            verify=False,
+            timeout=30,
+        )
+        if cr.status_code not in (201, 204) and cr.status_code != 409:
+            raise RuntimeError(
+                f"Keycloak POST user {username} failed: {cr.status_code} {cr.text[:300]}"
+            )
+        r2 = requests.get(
+            f"{base}/admin/realms/{realm}/users",
+            params={"username": username, "exact": "true"},
+            headers={"Authorization": f"Bearer {admin_token}"},
+            verify=False,
+            timeout=30,
+        )
+        if r2.status_code != 200 or not r2.json():
+            raise RuntimeError(f"Could not resolve Keycloak user id for {username}")
+        user_id = r2.json()[0]["id"]
+
+    # Non-temporary password via reset-password: a temporary one forces a
+    # reset flow that blocks the password grant.
+    rsp = requests.put(
+        f"{base}/admin/realms/{realm}/users/{user_id}/reset-password",
+        json={"type": "password", "value": password, "temporary": False},
+        headers=headers,
+        verify=False,
+        timeout=30,
+    )
+    if rsp.status_code not in (200, 204):
+        raise RuntimeError(
+            f"Keycloak reset-password for {username} failed: "
+            f"{rsp.status_code} {rsp.text[:300]}"
+        )
+
+    # Verify-after-write: RHBK reports 2xx while silently dropping or keeping
+    # stale unmanaged attributes, so read the stored user back.
+    vr = requests.get(
+        f"{base}/admin/realms/{realm}/users/{user_id}",
+        headers={"Authorization": f"Bearer {admin_token}"},
+        verify=False,
+        timeout=30,
+    )
+    if vr.status_code != 200:
+        raise RuntimeError(
+            f"Keycloak verify GET user {username} failed: "
+            f"{vr.status_code} {vr.text[:300]}"
+        )
+    user = vr.json()
+    attrs = user.get("attributes") or {}
+    if attrs.get("org_id"):
+        raise RuntimeError(
+            f"Keycloak user {username} still carries org_id "
+            f"{attrs['org_id']!r} after write — the missing-org_id claim "
+            f"boundary would not be exercised; stored user: {user!r:.300}"
+        )
+    acct = attrs.get("account_number") or []
+    if not acct or not acct[0]:
+        raise RuntimeError(
+            f"Keycloak user {username} is missing account_number after write "
+            f"(RHBK likely dropped an unmanaged attribute); stored user: {user!r:.300}"
+        )
+    for field in ("firstName", "lastName"):
+        if not (user.get(field) or "").strip():
+            raise RuntimeError(
+                f"Keycloak user {username} has empty {field} — RHBK v26 "
+                f"blocks login for such users; stored user: {user!r:.300}"
+            )
+
+    # Group-cleanliness: group-attribute inheritance would supply org_id in
+    # the token and defeat the missing-claim boundary (live-verified).
+    gr = requests.get(
+        f"{base}/admin/realms/{realm}/users/{user_id}/groups",
+        headers={"Authorization": f"Bearer {admin_token}"},
+        verify=False,
+        timeout=30,
+    )
+    if gr.status_code != 200:
+        raise RuntimeError(
+            f"Keycloak list groups for {username} failed: "
+            f"{gr.status_code} {gr.text[:300]}"
+        )
+    groups = gr.json()
+    if groups:
+        names = [g.get("name") for g in groups]
+        raise RuntimeError(
+            f"Keycloak user {username} has group memberships {names!r} — "
+            f"group-attribute inheritance could supply org_id and defeat "
+            f"the missing-org_id claim boundary"
+        )
 
 
 @pytest.mark.auth
@@ -495,7 +661,7 @@ class TestRBACSecurityBoundaries:
     @pytest.mark.parametrize(
         "malicious_org_id,expected_status",
         [
-            ("", 400),  # Empty org_id should be rejected by validation
+            ("", 401),  # No org_id attribute at all → gateway claim-layer 401
             ("999999999999999999999999", 403),  # Numeric overflow - wrong tenant
             ("../../../etc/passwd", 403),  # Path traversal attempt
             ("1' OR '1'='1", 403),  # SQL injection attempt
@@ -518,6 +684,17 @@ class TestRBACSecurityBoundaries:
 
         Envoy accepts the JWT (valid signature); Lua embeds org_id into
         ``X-Rh-Identity``; Koku/RBAC must reject the request.
+
+        Empty case (#1245): Keycloak drops empty-string attribute values, so
+        ``org_id=""`` provisioning can never yield a token with an *empty*
+        org_id claim — that boundary is unreachable. The empty case instead
+        provisions a user with NO org_id attribute (the reachable state) and
+        asserts the gateway's claim-layer rejection exactly: 401 with an
+        ``org_id`` message ("Unauthorized: Missing org_id in JWT claims",
+        configmap-envoy.yaml). This is a real realm-signed token, superseding
+        an earlier forge-JWT design (owner-acknowledged 2026-12-25): a forged
+        token dies at the signature layer and never exercises the claim
+        boundary.
         """
         if not _check_gateway_reachable(gateway_url, http_session):
             pytest.skip("Gateway service not available")
@@ -532,19 +709,33 @@ class TestRBACSecurityBoundaries:
             pytest.skip("Could not obtain Keycloak master admin token")
 
         account_number = os.environ.get("TEST_ACCOUNT_NUMBER", _DEFAULT_ACCOUNT_NUMBER)
-        try:
-            ensure_realm_user_with_password(
-                keycloak_base_url=keycloak_config.url,
+        if param_id == "empty":
+            # No RuntimeError→skip masking here: without this user the
+            # missing-claim boundary cannot be exercised at all, so a
+            # provisioning failure must fail the test.
+            _provision_user_without_org_id(
+                keycloak_url=keycloak_config.url,
                 realm=keycloak_config.realm,
                 admin_token=admin_token,
                 username=username,
                 password=rbac_gateway_test_user_password,
-                org_id=malicious_org_id,
                 account_number=account_number,
                 email=f"{username}@rbac-gateway.test",
             )
-        except RuntimeError as exc:
-            pytest.skip(f"Keycloak user for org_id case {param_id!r}: {exc}")
+        else:
+            try:
+                ensure_realm_user_with_password(
+                    keycloak_base_url=keycloak_config.url,
+                    realm=keycloak_config.realm,
+                    admin_token=admin_token,
+                    username=username,
+                    password=rbac_gateway_test_user_password,
+                    org_id=malicious_org_id,
+                    account_number=account_number,
+                    email=f"{username}@rbac-gateway.test",
+                )
+            except RuntimeError as exc:
+                pytest.skip(f"Keycloak user for org_id case {param_id!r}: {exc}")
 
         token = obtain_password_grant_token(
             username,
@@ -559,6 +750,22 @@ class TestRBACSecurityBoundaries:
             timeout=90,
             verify=False,
         )
+        if param_id == "empty":
+            # Exact claim-layer assertion: the token is realm-signed and
+            # valid, so a 2xx or a signature-only 401 (no org_id detail)
+            # means the missing-claim boundary was NOT exercised —
+            # investigate, never relax to observed behavior.
+            assert response.status_code == 401, (
+                f"org_id case {param_id!r} (no org_id attribute): expected "
+                f"exactly 401, got {response.status_code}: {response.text[:300]}"
+            )
+            assert "org_id" in response.text, (
+                f"org_id case {param_id!r}: 401 without an org_id claim-layer "
+                f"detail — likely rejected at the signature layer instead: "
+                f"{response.text[:300]}"
+            )
+            return
+
         # 401 = Envoy/Lua rejects bad org_id before Koku; 400/403/424 = backend deny
         allowed = {expected_status, 400, 401, 403, 424}
         assert response.status_code in allowed, (
