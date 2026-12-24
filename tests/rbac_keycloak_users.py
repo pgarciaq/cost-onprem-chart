@@ -12,7 +12,7 @@ from typing import Optional
 
 import requests
 
-from utils import get_secret_value
+from utils import get_secret_value, normalize_org_id
 
 logger = logging.getLogger(__name__)
 
@@ -75,6 +75,47 @@ def _realm_user_id(
     return users[0]["id"] if users else None
 
 
+def ensure_unmanaged_attribute_policy(
+    base: str,
+    realm: str,
+    admin_token: str,
+) -> None:
+    """Force the realm user-profile ``unmanagedAttributePolicy`` to ``ADMIN_EDIT``.
+
+    RHBK v26 enforces a User Profile: attributes not registered in the profile
+    (``org_id`` / ``account_number``) are silently dropped on write unless the
+    realm's unmanaged-attribute policy allows admin edits. The default policy
+    rejects unmanaged attributes, so user POST/PUT still return 2xx while the
+    attributes vanish. GET-modify-PUT the profile so the rest survives.
+
+    Lab-verified recipe: ``.cursor/rules/aarch64-sno-deployment.mdc`` §6.
+    Do NOT register ``org_id`` / ``account_number`` as explicit profile
+    attributes — that triggers "Account is not fully set up" on login.
+    """
+    headers = {
+        "Authorization": f"Bearer {admin_token}",
+        "Content-Type": "application/json",
+    }
+    url = f"{base}/admin/realms/{realm}/users/profile"
+
+    r = requests.get(url, headers=headers, verify=False, timeout=30)
+    if r.status_code != 200:
+        raise RuntimeError(
+            f"Keycloak GET users/profile failed: {r.status_code} {r.text[:300]}"
+        )
+    profile = r.json()
+    if profile.get("unmanagedAttributePolicy") == "ADMIN_EDIT":
+        return
+
+    profile["unmanagedAttributePolicy"] = "ADMIN_EDIT"
+    pr = requests.put(url, json=profile, headers=headers, verify=False, timeout=30)
+    if pr.status_code not in (200, 204):
+        raise RuntimeError(
+            f"Keycloak PUT users/profile (unmanagedAttributePolicy=ADMIN_EDIT) "
+            f"failed: {pr.status_code} {pr.text[:300]}"
+        )
+
+
 def ensure_realm_user_with_password(
     *,
     keycloak_base_url: str,
@@ -86,19 +127,42 @@ def ensure_realm_user_with_password(
     account_number: str,
     email: str,
 ) -> None:
-    """Create or update a realm user with org_id / account_number attributes."""
+    """Create or update a realm user with org_id / account_number attributes.
+
+    RHBK v26 hardening (issue #1229):
+
+    - Forces the realm's unmanaged-attribute policy to ``ADMIN_EDIT`` first,
+      so ``org_id`` / ``account_number`` are not silently dropped on write.
+    - Always sends non-empty ``firstName`` / ``lastName`` — RHBK's default
+      user profile requires them and users without them cannot log in
+      (koku-service-operator precedent).
+    - Writes ``org_id`` bare (no ``org`` prefix): Koku prepends ``org`` to the
+      JWT claim to form the tenant schema, so a prefixed value would create
+      the ``orgorg...`` schema and break source/manifest matching.
+    - Verifies the write by GETting the user back: attributes and names must
+      be present, else ``RuntimeError`` naming the missing fields.
+    """
     base = keycloak_base_url.rstrip("/")
     headers = {
         "Authorization": f"Bearer {admin_token}",
         "Content-Type": "application/json",
     }
 
+    org_id = normalize_org_id(org_id)
+
+    ensure_unmanaged_attribute_policy(base, realm, admin_token)
+
     user_id = _realm_user_id(base, realm, admin_token, username)
+    # firstName/lastName are required by RHBK's default user profile.
+    # Without them Keycloak interrupts OIDC with VERIFY_PROFILE
+    # ("Account is not fully set up") and users cannot log in.
     body = {
         "username": username,
         "enabled": True,
         "email": email,
         "emailVerified": True,
+        "firstName": username.capitalize(),
+        "lastName": "User",
         "attributes": {
             "org_id": [org_id],
             "account_number": [account_number],
@@ -150,6 +214,42 @@ def ensure_realm_user_with_password(
         raise RuntimeError(
             f"Keycloak reset-password for {username} failed: "
             f"{pr.status_code} {pr.text[:300]}"
+        )
+
+    # Verify-after-write: RHBK reports 2xx on user writes while silently
+    # dropping unmanaged attributes (see ensure_unmanaged_attribute_policy).
+    vr = requests.get(
+        f"{base}/admin/realms/{realm}/users/{user_id}",
+        headers={"Authorization": f"Bearer {admin_token}"},
+        verify=False,
+        timeout=30,
+    )
+    if vr.status_code != 200:
+        raise RuntimeError(
+            f"Keycloak verify GET user {username} failed: "
+            f"{vr.status_code} {vr.text[:300]}"
+        )
+    user = vr.json()
+    attrs = user.get("attributes") or {}
+    missing = []
+    for field in ("org_id", "account_number"):
+        values = attrs.get(field) or []
+        if not values or not values[0]:
+            missing.append(field)
+    for field in ("firstName", "lastName"):
+        if not (user.get(field) or "").strip():
+            missing.append(field)
+    if missing:
+        raise RuntimeError(
+            f"Keycloak user {username} is missing {missing} after write "
+            f"(RHBK likely dropped unmanaged attributes — see "
+            f"ensure_unmanaged_attribute_policy); stored user: {user!r:.300}"
+        )
+    stored_org_id = (attrs.get("org_id") or [""])[0]
+    if stored_org_id.startswith("org") and stored_org_id[3:].isdigit():
+        raise RuntimeError(
+            f"Keycloak user {username} has org_id {stored_org_id!r} with the "
+            f"'org' prefix — Koku would form the 'orgorg' tenant schema"
         )
 
 
