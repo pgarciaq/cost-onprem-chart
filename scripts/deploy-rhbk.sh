@@ -768,6 +768,7 @@ spec:
     rememberMe: true
     resetPasswordAllowed: true
     verifyEmail: false
+    unmanagedAttributePolicy: ADMIN_EDIT
     clientScopes:
       - name: api.console
         description: "API Console access scope for cost management"
@@ -1605,7 +1606,9 @@ create_or_update_user() {
     local password=$(echo "$user_json" | jq -r '.password // "changeme"')
     local email=$(echo "$user_json" | jq -r '.email // (.username + "@noreply.local")')
     local first_name=$(echo "$user_json" | jq -r '.firstName // "User"')
-    local last_name=$(echo "$user_json" | jq -r '.lastName // ""')
+    # RHBK v26's default user profile requires a non-empty lastName — users
+    # without one cannot log in ("Account is not fully set up").
+    local last_name=$(echo "$user_json" | jq -r '.lastName // "User"')
     local org_id
     org_id=$(normalize_org_id "$(echo "$user_json" | jq -r '.orgId // "1234567"')")
     local account_number=$(echo "$user_json" | jq -r '.accountNumber // "7890123"')
@@ -1640,11 +1643,23 @@ create_or_update_user() {
         USER_ID=$(safe_jq '.[0].id // empty' "$USERS_RESPONSE")
 
         if [ -n "$USER_ID" ]; then
-            curl -sk -X PUT "$keycloak_url/admin/realms/$REALM_NAME/users/$USER_ID" \
+            local tmp_update
+            tmp_update=$(mktemp "${TMPDIR:-/tmp}/rhbk-update-XXXXXX")
+            local UPDATE_HTTP_CODE
+            UPDATE_HTTP_CODE=$(curl -sk -o "$tmp_update" -w "%{http_code}" \
+                -X PUT "$keycloak_url/admin/realms/$REALM_NAME/users/$USER_ID" \
                 -H "Authorization: Bearer $access_token" \
                 -H "Content-Type: application/json" \
-                -d "$create_payload" >/dev/null 2>&1
-            echo_success "✓ User '$username' updated"
+                -d "$create_payload" 2>/dev/null)
+            if [ "$UPDATE_HTTP_CODE" = "204" ] || [ "$UPDATE_HTTP_CODE" = "200" ]; then
+                echo_success "✓ User '$username' updated"
+            else
+                echo_error "Failed to update user '$username' (HTTP $UPDATE_HTTP_CODE)"
+                echo_error "Response: $(head -c 300 "$tmp_update" 2>/dev/null)"
+                rm -f "$tmp_update"
+                return 1
+            fi
+            rm -f "$tmp_update"
         fi
     elif [ "$USER_HTTP_CODE" = "201" ] || [ "$USER_HTTP_CODE" = "200" ]; then
         sleep 2
@@ -1653,6 +1668,12 @@ create_or_update_user() {
             -H "Content-Type: application/json" 2>/dev/null)
         USER_ID=$(safe_jq '.[0].id // empty' "$USERS_RESPONSE")
         echo_success "✓ User '$username' created"
+    else
+        echo_error "Failed to create user '$username' (HTTP $USER_HTTP_CODE)"
+        if [ -n "$USER_RESPONSE" ]; then
+            echo_error "Response: $(echo "$USER_RESPONSE" | head -c 300)"
+        fi
+        return 1
     fi
 
     if [ -z "$USER_ID" ]; then
@@ -1673,6 +1694,43 @@ create_or_update_user() {
     else
         echo_warning "Could not set password for user '$username' (HTTP $pw_http_code)"
     fi
+
+    # Verify-after-write: RHBK v26 returns 2xx on user writes while silently
+    # dropping unmanaged attributes (see ensure_unmanaged_attribute_policy).
+    # Re-read the user and assert attributes and names are present.
+    local tmp_verify
+    tmp_verify=$(mktemp "${TMPDIR:-/tmp}/rhbk-verify-XXXXXX")
+    local verify_http_code
+    verify_http_code=$(curl -sk -o "$tmp_verify" -w "%{http_code}" \
+        -X GET "$keycloak_url/admin/realms/$REALM_NAME/users/$USER_ID" \
+        -H "Authorization: Bearer $access_token" \
+        -H "Content-Type: application/json" 2>/dev/null)
+    if [ "$verify_http_code" != "200" ]; then
+        echo_error "Verify GET for user '$username' failed (HTTP $verify_http_code)"
+        rm -f "$tmp_verify"
+        return 1
+    fi
+
+    local missing_fields
+    if ! missing_fields=$(jq -r '
+        def nonempty: (. // "") | gsub("^\\s+|\\s+$"; "") | length > 0;
+        [ (if (((.attributes.org_id // [])[0] // "") | nonempty) then empty else "org_id" end),
+          (if (((.attributes.account_number // [])[0] // "") | nonempty) then empty else "account_number" end),
+          (if ((.firstName // "") | nonempty) then empty else "firstName" end),
+          (if ((.lastName // "") | nonempty) then empty else "lastName" end)
+        ] | join(",")' "$tmp_verify" 2>/dev/null); then
+        echo_error "Verify GET for user '$username' returned invalid JSON"
+        rm -f "$tmp_verify"
+        return 1
+    fi
+    rm -f "$tmp_verify"
+
+    if [ -n "$missing_fields" ]; then
+        echo_error "User '$username' is missing fields after write: $missing_fields"
+        echo_error "RHBK likely dropped unmanaged attributes — check ensure_unmanaged_attribute_policy"
+        return 1
+    fi
+    echo_success "✓ Verified user '$username' (org_id, account_number, firstName, lastName present)"
 
     # Manage org-admin realm role assignment based on orgAdmin flag.
     # This ensures the declared state in realmUsers is enforced on every run.
@@ -1721,6 +1779,72 @@ _obtain_admin_token() {
         -d "client_id=admin-cli" 2>/dev/null | jq -r '.access_token // empty'
 }
 
+# Force the realm user-profile unmanagedAttributePolicy to ADMIN_EDIT.
+# RHBK v26 enforces a User Profile: attributes not registered in the profile
+# (org_id / account_number) are silently dropped on user writes while the
+# API still returns 2xx. The default policy rejects unmanaged attributes,
+# so this must run before any user attribute write.
+# Mirrors ensure_unmanaged_attribute_policy() in tests/rbac_keycloak_users.py
+# (lab-verified recipe: .cursor/rules/aarch64-sno-deployment.mdc §6).
+# Do NOT register org_id / account_number as explicit profile attributes —
+# that triggers "Account is not fully set up" on login.
+# Args: $1=keycloak_url $2=access_token (realm from $REALM_NAME)
+ensure_unmanaged_attribute_policy() {
+    local keycloak_url="$1"
+    local access_token="$2"
+
+    local profile_url="$keycloak_url/admin/realms/$REALM_NAME/users/profile"
+
+    local tmp_profile
+    tmp_profile=$(mktemp "${TMPDIR:-/tmp}/rhbk-profile-XXXXXX")
+    local profile_http_code
+    profile_http_code=$(curl -sk -o "$tmp_profile" -w "%{http_code}" \
+        -X GET "$profile_url" \
+        -H "Authorization: Bearer $access_token" \
+        -H "Content-Type: application/json" 2>/dev/null)
+
+    if [ "$profile_http_code" != "200" ]; then
+        echo_error "Keycloak GET users/profile for realm '$REALM_NAME' failed (HTTP $profile_http_code)"
+        rm -f "$tmp_profile"
+        return 1
+    fi
+
+    if [ "$(jq -r '.unmanagedAttributePolicy // empty' "$tmp_profile" 2>/dev/null)" = "ADMIN_EDIT" ]; then
+        echo_info "Realm '$REALM_NAME' unmanaged attribute policy already ADMIN_EDIT"
+        rm -f "$tmp_profile"
+        return 0
+    fi
+
+    # GET-modify-PUT so the rest of the profile survives.
+    local updated_profile
+    if ! updated_profile=$(jq '.unmanagedAttributePolicy = "ADMIN_EDIT"' "$tmp_profile" 2>/dev/null); then
+        echo_error "Failed to modify users/profile JSON for realm '$REALM_NAME'"
+        rm -f "$tmp_profile"
+        return 1
+    fi
+    rm -f "$tmp_profile"
+
+    if [ -z "$updated_profile" ]; then
+        echo_error "Failed to modify users/profile JSON for realm '$REALM_NAME'"
+        return 1
+    fi
+
+    local put_http_code
+    put_http_code=$(curl -sk -o /dev/null -w "%{http_code}" \
+        -X PUT "$profile_url" \
+        -H "Authorization: Bearer $access_token" \
+        -H "Content-Type: application/json" \
+        -d "$updated_profile" 2>/dev/null)
+
+    if [ "$put_http_code" != "200" ] && [ "$put_http_code" != "204" ]; then
+        echo_error "Keycloak PUT users/profile (unmanagedAttributePolicy=ADMIN_EDIT) for realm '$REALM_NAME' failed (HTTP $put_http_code)"
+        return 1
+    fi
+
+    echo_success "✓ Realm '$REALM_NAME' unmanaged attribute policy set to ADMIN_EDIT"
+    return 0
+}
+
 # Create realm users from jwtAuth.realmUsers (values file) or defaults
 create_realm_users() {
     echo_header "CREATING REALM USERS"
@@ -1750,6 +1874,16 @@ create_realm_users() {
         return 1
     fi
     echo_success "Admin token obtained"
+
+    # RHBK v26: unmanaged attributes (org_id / account_number) are silently
+    # dropped on user writes unless the realm's user-profile policy allows
+    # admin edits. Runs unconditionally on every deploy — including when the
+    # KeycloakRealmImport already existed and create_kubernetes_realm skipped
+    # the import — because pre-existing realms still need the policy fix.
+    if ! ensure_unmanaged_attribute_policy "$KEYCLOAK_URL" "$ACCESS_TOKEN"; then
+        echo_error "Cannot safely provision realm users without the ADMIN_EDIT unmanaged attribute policy"
+        return 1
+    fi
 
     local USERS_JSON
     USERS_JSON=$(get_realm_users_json)
