@@ -1,11 +1,13 @@
 """
 Unit tests for ``rbac_keycloak_users`` realm-user provisioning (issue #1229).
 
-RHBK v26 regression guards for the Keycloak Admin API helper. These run with
-no cluster: ``requests`` is replaced at the ``rbac_keycloak_users.requests``
-module attribute with a scripted fake, so the full Admin API call sequence
-(policy profile GET/PUT, user POST/PUT, reset-password, verify GET) is both
-controlled and inspectable.
+RHBK v26 regression guards for the Keycloak Admin API helper. Designed to
+run with no cluster (``requests`` is fully mocked): it is replaced at the
+``rbac_keycloak_users.requests`` module attribute with a scripted fake, so
+the full Admin API call sequence (policy profile GET/PUT, user POST/PUT,
+reset-password, verify GET) is both controlled and inspectable. A clusterless
+run has not itself been exercised — all runs so far hit the lab via the
+autouse session fixtures.
 """
 
 from __future__ import annotations

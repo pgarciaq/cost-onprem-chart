@@ -1711,6 +1711,10 @@ create_or_update_user() {
         return 1
     fi
 
+    # jq exits 0 with no output on empty input, which would false-pass the
+    # missing-fields check below — require a non-empty body first.
+    [ -s "$tmp_verify" ] || { echo_error "Verify GET for user '$username' returned an empty body (HTTP $verify_http_code)"; rm -f "$tmp_verify"; return 1; }
+
     local missing_fields
     if ! missing_fields=$(jq -r '
         def nonempty: (. // "") | gsub("^\\s+|\\s+$"; "") | length > 0;
