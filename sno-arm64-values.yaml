@@ -3,9 +3,13 @@
 # Uses internal OCP image registry
 # Image tag: branch-202611171356 (current ARM64 image build)
 
-# insights-rbac is amd64-only upstream; disabled on aarch64 SNO. Koku uses
-# ENHANCED_ORG_ADMIN=true and the metrics operator authenticates with the
-# Keycloak org-admin service-account role.
+# insights-rbac: the upstream image is amd64-only, but a native aarch64 build
+# works (podman build on the aarch64 hypervisor, pushed to the SNO registry —
+# verified on the -02 lab, ros-ocp-backend #1229; skopeo needed for the push,
+# podman hits a registry blob-reuse auth bug). This file targets -13, which
+# keeps rbac disabled (koku uses ENHANCED_ORG_ADMIN=True there); the -02 lab
+# runs with rbac enabled and koku ENHANCED_ORG_ADMIN=False — its values live
+# on the hypervisor at /root/cost-onprem-chart/sno-arm64-values.yaml.
 rbac:
   enabled: false
   image:
