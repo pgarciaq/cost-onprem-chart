@@ -1507,8 +1507,12 @@ assign_sync_client_realm_roles() {
     fi
     echo_success "Found realm-management client: $RM_CLIENT_UUID"
 
-    # Get the view-users and view-realm client role representations
-    local ROLES_NEEDED=("view-users" "query-users" "view-realm")
+    # Get the realm-management client roles the sync script needs.
+    # view-users/query-users: enumerate users for principal sync.
+    # view-realm: realm metadata.
+    # query-groups: list_groups and the /groups/{id}/children reads
+    # (get_subgroups) — without it the sync gets 403 at its first call.
+    local ROLES_NEEDED=("view-users" "query-users" "view-realm" "query-groups")
     local ROLE_PAYLOAD="["
     local first=true
 
@@ -1551,6 +1555,54 @@ assign_sync_client_realm_roles() {
         echo_success "✓ Assigned realm-management roles (${ROLES_NEEDED[*]}) to $SA_USERNAME"
     else
         echo_warning "Role assignment returned HTTP $HTTP_CODE (may already be assigned)"
+    fi
+
+    # Attach the built-in kc-admin-api client scope to the sync client.
+    # RHBK 26.6.8+ (CVE-2026-19688 fix) enforces an audience check on the
+    # Admin REST API: tokens must carry the kc-admin-api scope, which adds
+    # the Admin API base URL to the token's aud. Keycloak assigns it only
+    # to admin-cli and security-admin-console, so a custom client without
+    # it gets 401 {"error":"HTTP 401 Unauthorized"} on every admin call —
+    # with nothing logged server-side. Attached here, post-import,
+    # idempotently: realm-import client-scope wiring proved fragile (the
+    # import defines defaultClientScopes [openid] only), and an
+    # already-attached scope is a no-op (409 tolerated).
+    # See ros-ocp-backend #1250.
+    local SYNC_CLIENT_RESPONSE
+    SYNC_CLIENT_RESPONSE=$(curl -sk -X GET "$KEYCLOAK_URL/admin/realms/$REALM_NAME/clients?clientId=$RBAC_SYNC_CLIENT_ID" \
+        -H "Authorization: Bearer $ACCESS_TOKEN" 2>/dev/null)
+
+    local SYNC_CLIENT_UUID
+    # shellcheck disable=SC2016  # jq --arg expression is intentional
+    SYNC_CLIENT_UUID=$(safe_jq --arg cid "$RBAC_SYNC_CLIENT_ID" '.[] | select(.clientId == $cid) | .id // empty' "$SYNC_CLIENT_RESPONSE")
+
+    if [ -z "$SYNC_CLIENT_UUID" ]; then
+        echo_warning "Could not find client '$RBAC_SYNC_CLIENT_ID' — kc-admin-api scope not attached; keycloakSync tokens will be rejected with 401 (see #1250)"
+        return 1
+    fi
+
+    local KCADM_SCOPE_RESPONSE
+    KCADM_SCOPE_RESPONSE=$(curl -sk -X GET "$KEYCLOAK_URL/admin/realms/$REALM_NAME/client-scopes" \
+        -H "Authorization: Bearer $ACCESS_TOKEN" 2>/dev/null)
+
+    local KCADM_SCOPE_ID
+    # shellcheck disable=SC2016  # jq --arg expression is intentional
+    KCADM_SCOPE_ID=$(safe_jq --arg n "kc-admin-api" '.[] | select(.name == $n) | .id // empty' "$KCADM_SCOPE_RESPONSE")
+
+    if [ -z "$KCADM_SCOPE_ID" ]; then
+        echo_warning "Built-in 'kc-admin-api' client scope not found (RHBK < 26.6.8?) — keycloakSync tokens will be rejected with 401 (see #1250)"
+        return 1
+    fi
+
+    local SCOPE_HTTP
+    SCOPE_HTTP=$(curl -sk -o /dev/null -w "%{http_code}" -X PUT \
+        "$KEYCLOAK_URL/admin/realms/$REALM_NAME/clients/$SYNC_CLIENT_UUID/default-client-scopes/$KCADM_SCOPE_ID" \
+        -H "Authorization: Bearer $ACCESS_TOKEN" 2>/dev/null)
+
+    if [ "$SCOPE_HTTP" = "204" ] || [ "$SCOPE_HTTP" = "200" ] || [ "$SCOPE_HTTP" = "409" ]; then
+        echo_success "✓ Attached kc-admin-api client scope to $RBAC_SYNC_CLIENT_ID (RHBK 26.6.8+ admin-API audience check)"
+    else
+        echo_warning "kc-admin-api scope attachment returned HTTP $SCOPE_HTTP — keycloakSync may fail with 401 (see #1250)"
     fi
 }
 
