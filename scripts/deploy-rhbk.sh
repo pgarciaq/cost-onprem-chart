@@ -1435,6 +1435,12 @@ extract_client_secret() {
     extract_single_client_secret "$RBAC_SYNC_CLIENT_ID" "keycloak-client-secret-rbac-sync" || echo_warning "Failed to extract RBAC sync client secret"
     if [ "$NAMESPACE" != "$COST_MGMT_NAMESPACE" ]; then
         echo_info "Mirroring RBAC sync secret to namespace '$COST_MGMT_NAMESPACE'..."
+        # Ensure the target namespace exists: deploy-rhbk.sh can run
+        # standalone before the chart install creates it; without this,
+        # the mirror would abort a fresh deployment (see #1250 review).
+        oc get namespace "$COST_MGMT_NAMESPACE" >/dev/null 2>&1 \
+            || oc create namespace "$COST_MGMT_NAMESPACE" >/dev/null 2>&1 \
+            || true
         # oc get -o yaml carries the source secret's uid/resourceVersion;
         # re-applying that to an existing secret with a different uid yields
         # a Conflict and the copy silently stays stale (observed live
@@ -1607,19 +1613,21 @@ assign_sync_client_realm_roles() {
     KCADM_SCOPE_ID=$(safe_jq --arg n "kc-admin-api" '.[] | select(.name == $n) | .id // empty' "$KCADM_SCOPE_RESPONSE")
 
     if [ -z "$KCADM_SCOPE_ID" ]; then
-        echo_warning "Built-in 'kc-admin-api' client scope not found (RHBK < 26.6.8?) — keycloakSync tokens will be rejected with 401 (see #1250)"
-        return 1
-    fi
-
-    local SCOPE_HTTP
-    SCOPE_HTTP=$(curl -sk -o /dev/null -w "%{http_code}" -X PUT \
-        "$KEYCLOAK_URL/admin/realms/$REALM_NAME/clients/$SYNC_CLIENT_UUID/default-client-scopes/$KCADM_SCOPE_ID" \
-        -H "Authorization: Bearer $ACCESS_TOKEN" 2>/dev/null)
-
-    if [ "$SCOPE_HTTP" = "204" ] || [ "$SCOPE_HTTP" = "200" ] || [ "$SCOPE_HTTP" = "409" ]; then
-        echo_success "✓ Attached kc-admin-api client scope to $RBAC_SYNC_CLIENT_ID (RHBK 26.6.8+ admin-API audience check)"
+        # Older RHBK (< 26.6.8) has no kc-admin-api scope AND no audience
+        # check — the deployment works without it. Warn and continue; do
+        # not abort a functional deploy over a scope it does not need.
+        echo_warning "Built-in 'kc-admin-api' client scope not found (RHBK < 26.6.8?) — skipping scope attachment; keycloakSync tokens will be rejected with 401 on RHBK 26.6.8+ (see #1250)"
     else
-        echo_warning "kc-admin-api scope attachment returned HTTP $SCOPE_HTTP — keycloakSync may fail with 401 (see #1250)"
+        local SCOPE_HTTP
+        SCOPE_HTTP=$(curl -sk -o /dev/null -w "%{http_code}" -X PUT \
+            "$KEYCLOAK_URL/admin/realms/$REALM_NAME/clients/$SYNC_CLIENT_UUID/default-client-scopes/$KCADM_SCOPE_ID" \
+            -H "Authorization: Bearer $ACCESS_TOKEN" 2>/dev/null)
+
+        if [ "$SCOPE_HTTP" = "204" ] || [ "$SCOPE_HTTP" = "200" ] || [ "$SCOPE_HTTP" = "409" ]; then
+            echo_success "✓ Attached kc-admin-api client scope to $RBAC_SYNC_CLIENT_ID (RHBK 26.6.8+ admin-API audience check)"
+        else
+            echo_warning "kc-admin-api scope attachment returned HTTP $SCOPE_HTTP — keycloakSync may fail with 401 (see #1250)"
+        fi
     fi
 }
 
