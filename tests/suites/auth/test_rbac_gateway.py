@@ -759,9 +759,11 @@ class TestRBACSecurityBoundaries:
                 f"org_id case {param_id!r} (no org_id attribute): expected "
                 f"exactly 401, got {response.status_code}: {response.text[:300]}"
             )
-            assert "org_id" in response.text, (
-                f"org_id case {param_id!r}: 401 without an org_id claim-layer "
-                f"detail — likely rejected at the signature layer instead: "
+            # Gateway contract: the claim-layer rejection body is exactly
+            # "Unauthorized: Missing org_id in JWT claims" (configmap-envoy.yaml).
+            assert "Missing org_id" in response.text, (
+                f"org_id case {param_id!r}: 401 without the 'Missing org_id' "
+                f"claim-layer detail — likely rejected at the signature layer instead: "
                 f"{response.text[:300]}"
             )
             return
