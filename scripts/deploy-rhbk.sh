@@ -2259,7 +2259,13 @@ create_org_groups() {
                         fi
                     fi
                 else
-                    echo_warning "  User '$u_name' not found in Keycloak, skipping group assignment"
+                    # Owner decision 2026-12-25: fail the org, not a silent
+                    # skip (#1249). Nearly unreachable through a full deploy:
+                    # create_realm_users aborts on any user failure (set -e)
+                    # before create_org_groups runs — only the standalone
+                    # driver reaches this branch.
+                    echo_error "  User '$u_name' not found in Keycloak: jwtAuth.realmUsers entry must exist before group assignment"
+                    org_failed=1
                 fi
             fi
             u=$((u + 1))
