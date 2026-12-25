@@ -129,10 +129,14 @@ class KeycloakClient:
         return members
 
     def get_subgroups(self, group_id):
-        """Fetch child groups of a parent group via the group representation."""
+        """Fetch child groups of a parent group via the children endpoint.
+
+        RHBK v26.6.9 strips ``subGroups`` from the parent group's GET
+        representation even when the child exists (lab-verified 2026-12-25),
+        so the children endpoint is the authoritative source (#1246).
+        """
         self.ensure_authenticated()
-        group = self._get(f"/groups/{urllib.parse.quote(group_id)}")
-        return group.get("subGroups", [])
+        return self._get(f"/groups/{urllib.parse.quote(group_id)}/children")
 
 
 def sync(org_id, account_number, kc_users, admin_usernames, prune_orphans):

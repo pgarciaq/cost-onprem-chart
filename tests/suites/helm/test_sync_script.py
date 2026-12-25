@@ -162,10 +162,16 @@ class TestKeycloakClient:
         kc._token_acquired_at = __import__("time").monotonic()
         kc._token_expires_in = 300
 
-        group_repr = {"id": "parent-group-id", "name": "org-org1", "subGroups": [{"id": "sg1", "name": "org-admin"}]}
-        with mock.patch("urllib.request.urlopen", return_value=_make_http_response(group_repr)):
+        # The children endpoint is the authoritative source: RHBK v26.6.9
+        # strips .subGroups from the parent-GET representation (#1246).
+        children = [{"id": "sg1", "name": "org-admin"}]
+        with mock.patch("urllib.request.urlopen", return_value=_make_http_response(children)) as mock_open:
             result = kc.get_subgroups("parent-group-id")
 
+        requested_url = mock_open.call_args[0][0].full_url
+        assert requested_url.endswith("/groups/parent-group-id/children"), (
+            "get_subgroups must use the children endpoint, not the parent-GET .subGroups field"
+        )
         assert len(result) == 1
         assert result[0]["name"] == "org-admin"
 
