@@ -1435,11 +1435,28 @@ extract_client_secret() {
     extract_single_client_secret "$RBAC_SYNC_CLIENT_ID" "keycloak-client-secret-rbac-sync" || echo_warning "Failed to extract RBAC sync client secret"
     if [ "$NAMESPACE" != "$COST_MGMT_NAMESPACE" ]; then
         echo_info "Mirroring RBAC sync secret to namespace '$COST_MGMT_NAMESPACE'..."
-        oc get secret keycloak-client-secret-rbac-sync -n "$NAMESPACE" -o yaml \
-            | sed "s/namespace: $NAMESPACE/namespace: $COST_MGMT_NAMESPACE/" \
-            | oc apply -n "$COST_MGMT_NAMESPACE" -f - >/dev/null 2>&1 \
-            && echo_success "Mirrored secret to $COST_MGMT_NAMESPACE" \
-            || echo_warning "Failed to mirror sync secret to $COST_MGMT_NAMESPACE"
+        # oc get -o yaml carries the source secret's uid/resourceVersion;
+        # re-applying that to an existing secret with a different uid yields
+        # a Conflict and the copy silently stays stale (observed live
+        # 2026-12-26, #1250 window). Emit a clean manifest instead.
+        local MIRROR_MANIFEST
+        MIRROR_MANIFEST=$(oc get secret keycloak-client-secret-rbac-sync -n "$NAMESPACE" -o json 2>/dev/null \
+            | jq -c --arg ns "$COST_MGMT_NAMESPACE" '{apiVersion, kind, type, data, metadata: {name: .metadata.name, namespace: $ns}}')
+        if [ -z "$MIRROR_MANIFEST" ] \
+            || ! echo "$MIRROR_MANIFEST" | oc apply -n "$COST_MGMT_NAMESPACE" -f - >/dev/null 2>&1; then
+            echo_error "Failed to mirror RBAC sync secret to '$COST_MGMT_NAMESPACE'"
+            return 1
+        fi
+        # Verify after write: both copies must carry identical data,
+        # or keycloakSync would authenticate with a stale secret.
+        local SRC_DATA DST_DATA
+        SRC_DATA=$(oc get secret keycloak-client-secret-rbac-sync -n "$NAMESPACE" -o json 2>/dev/null | jq -S -c .data)
+        DST_DATA=$(oc get secret keycloak-client-secret-rbac-sync -n "$COST_MGMT_NAMESPACE" -o json 2>/dev/null | jq -S -c .data)
+        if [ -z "$SRC_DATA" ] || [ "$SRC_DATA" != "$DST_DATA" ]; then
+            echo_error "RBAC sync secret mismatch between '$NAMESPACE' and '$COST_MGMT_NAMESPACE' — keycloakSync would use a stale secret (see #1250)"
+            return 1
+        fi
+        echo_success "✓ Mirrored and verified RBAC sync secret in '$COST_MGMT_NAMESPACE'"
     fi
 
     echo ""
